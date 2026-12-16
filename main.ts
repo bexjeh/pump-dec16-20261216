@@ -8,32 +8,35 @@
 import { createInterface } from "node:readline";
 
 const P = {
-  minReal: 11, // SOL of real reserve before a curve counts as liquid
-  dipLo: 0.42, // price/peak band for a dip entry
-  dipHi: 0.72,
+  minReal: 13, // SOL of real reserve before a curve counts as liquid
+  dipLo: 0.5, // price/peak band for a dip entry
+  dipHi: 0.7,
   bounce: 1.05, // required rise off the low since the peak
+  troughFresh: 40, // slots: a stale trough is not a bounce setup
   probe: 0.2, // first buy, SOL
   target: 5.5, // add toward this cost, SOL (equity-scaled below)
-  addMinGain: -0.05, // keep adding while gain stays above this
-  addEvery: 12, // slots between adds on one mint
-  takeProfit: 0.25,
+  equityFrac: 0.41, // per-position target as a share of equity
+  addMinGain: -0.1, // keep adding while gain stays above this
+  addEvery: 0, // adds only on batches where the mint itself traded
+  takeProfit: 0.15,
   stopLoss: -0.12,
-  trailArm: 0.16, // trailing exit arms after this gain
-  trailGive: 0.1, // and fires after giving back this much
-  stallSlots: 2600, // recycle a position that goes nowhere this long
-  stallBand: 0.09, // stall only when |gain| is inside this band
-  cooldown: 900, // slots before re-entering a mint we exited
-  crowdMax: 3, // crowd sleeve slots
+  trailArm: 9, // trailing exit measured worse than plain take-profit: off
+  trailGive: 0.1,
+  stallSlots: 1000000000, // stall recycling measured worse at every setting: off
+  stallBand: 0.09,
+  cooldown: 600, // slots before re-entering a mint we exited
+  crowdMax: 0, // crowd sleeve measured as poison on this kit: disabled
   crowdBuyers: 6, // distinct recent buyers for a crowd entry
   crowdMinReal: 6,
   crowdTarget: 2.4,
   crowdProbe: 0.15,
   haltDrawdown: 0.3, // stop opening new risk past this equity drawdown
-  slipBps: 2500,
+  slipBps: 2500, // sell slippage tolerance
+  buySlipBps: 10000, // buys fill through fast bounces; measured best wide
 };
 
 type Curve = {
-  peak: number; low: number; price: number; real: number;
+  peak: number; low: number; lowSlot: number; price: number; real: number;
   vq: number; vt: number; slot: number; trades: number;
   buyers: Map<string, number>; buyVol: number; sellVol: number;
   born: number; complete: boolean;
@@ -80,7 +83,7 @@ function onEvent(ev: any, slot: number): void {
   if (!mint) return;
   let c = curves.get(mint);
   if (!c) {
-    c = { peak: 0, low: Infinity, price: 0, real: 0, vq: 0, vt: 0, slot,
+    c = { peak: 0, low: Infinity, lowSlot: -1000000, price: 0, real: 0, vq: 0, vt: 0, slot,
       trades: 0, buyers: new Map(), buyVol: 0, sellVol: 0, born: slot, complete: false };
     curves.set(mint, c);
   }
@@ -91,9 +94,9 @@ function onEvent(ev: any, slot: number): void {
   if (vq > 0 && vt > 0) {
     c.vq = vq; c.vt = vt; c.real = real; c.slot = slot;
     c.price = vq / vt;
-    if (real >= P.minReal * 0.6) {
-      if (c.price > c.peak) { c.peak = c.price; c.low = c.price; }
-      else if (c.price < c.low) c.low = c.price;
+    if (real >= P.minReal) {
+      if (c.price > c.peak) { c.peak = c.price; c.low = c.price; c.lowSlot = slot; }
+      else if (c.price < c.low) { c.low = c.price; c.lowSlot = slot; }
     }
   }
   if (ev.event === "TradeEvent") {
@@ -192,16 +195,16 @@ function decide(batch: any): any[] {
     for (const [mint, pos] of held) {
       const c = curves.get(mint);
       if (!c || c.complete || pendingMint.has(mint) || used.has(mint)) continue;
-      if (slot - pos.lastAdd < P.addEvery) continue;
+      if (!touched.has(mint) || slot - pos.lastAdd < P.addEvery) continue;
       const gain = pos.cost > 0 ? markValue(c, pos.tokens) / pos.cost - 1 : 0;
-      const target = Math.min(pos.target, Math.max(1.2, eq * 0.6));
+      const target = Math.min(pos.target, Math.max(1.2, eq * P.equityFrac));
       if (gain <= P.addMinGain || pos.cost >= target) continue;
       const want = Math.min(target - pos.cost, cash * 0.85);
       const size = clampBuy(want, c.real);
       if (size < 0.02) continue;
       if (push({ side: "buy", mint,
         quote_lamports: String(Math.floor(size * 1e9)),
-        max_slippage_bps: P.slipBps })) pos.lastAdd = slot;
+        max_slippage_bps: P.buySlipBps })) pos.lastAdd = slot;
     }
   }
 
@@ -218,7 +221,8 @@ function decide(batch: any): any[] {
       if (c.peak <= 0 || c.price <= 0 || slot - c.slot > 400) continue;
       const ratio = c.price / c.peak;
       if (c.real >= P.minReal && ratio >= P.dipLo && ratio <= P.dipHi &&
-          c.low > 0 && c.price >= c.low * P.bounce) {
+          c.low > 0 && c.price >= c.low * P.bounce &&
+          slot - c.lowSlot <= P.troughFresh) {
         dips.push([c.real * (1 - ratio), mint, c]);
       } else if (c.real >= P.crowdMinReal && c.buyers.size >= P.crowdBuyers &&
           ratio >= 0.88 && slot - c.born < 9000) {
@@ -234,8 +238,9 @@ function decide(batch: any): any[] {
       if (size < 0.02) return false;
       const ok = push({ side: "buy", mint,
         quote_lamports: String(Math.floor(size * 1e9)),
-        max_slippage_bps: P.slipBps });
+        max_slippage_bps: P.buySlipBps });
       if (ok) {
+        c.peak = c.price; c.low = c.price; c.lowSlot = slot;
         held.set(mint, { cost: size, tokens: 0, since: slot, lastAdd: slot,
           peakGain: 0, crowd, target });
         boughtCoins.add(mint);
